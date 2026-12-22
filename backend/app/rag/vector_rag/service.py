@@ -39,9 +39,13 @@ from app.rag.vector_rag.prompts import (
     build_strict_retry_prompt,
     clean_and_validate_answer,
     filter_table_noise,
+    format_evidence_context,
     is_leaked_or_invalid,
 )
 from app.rag.vector_rag.retriever import citations_from, retrieve_chunks
+from app.retrieval.diagnostics import log_rag_diagnostics
+from app.retrieval.query_understanding import analyze_query, classify_query_intent
+from app.retrieval.reranker import LocalReranker
 
 try:
     from llama_index.llms.openai import OpenAI
@@ -151,7 +155,18 @@ class VectorRAGService:
         top_k: int | None,
     ) -> VectorQueryResponse:
         started = time.perf_counter()
-        retrieved = self.retrieve(question, paper_ids, top_k)
+        resolved_top_k = self.resolve_top_k(top_k)
+
+        # 1. Query understanding & Intent analysis
+        query_analysis = analyze_query(question)
+        candidate_k = max(resolved_top_k * 3, getattr(self.settings, "retrieval_candidate_k", 15))
+
+        # 2. Vector candidate retrieval with rewritten query
+        retrieved = self.retrieve(query_analysis.retrieval_query, paper_ids, candidate_k)
+        if not retrieved.results and query_analysis.retrieval_query != question:
+            # Fallback to literal question if expanded query yielded no hits
+            retrieved = self.retrieve(question, paper_ids, candidate_k)
+
         if not retrieved.results:
             total_latency_ms = _elapsed_ms(started)
             logger.info(
@@ -172,33 +187,51 @@ class VectorRAGService:
                 llm_model=configured_llm_model_name(self.settings),
             )
 
-        candidate_chunks = retrieved.results[:3]
-        evidence_blocks = []
-        for i, chunk in enumerate(candidate_chunks, start=1):
-            clean_chunk = filter_table_noise(chunk.text)
-            if clean_chunk:
-                evidence_blocks.append(f"Evidence {i}:\n{clean_chunk}")
-        context_str = "\n\n".join(evidence_blocks)
+        # 3. Local Reranking & Section Filtering
+        embed_model, _ = self._prepare_embedding()
+        reranker = LocalReranker(self.settings, embed_model=embed_model)
+        reranked_chunks = reranker.rerank(
+            retrieved.results,
+            query_analysis,
+            top_k=resolved_top_k,
+        )
 
+        # 4. Context Construction with Section Provenance
+        context_str = format_evidence_context(reranked_chunks)
+
+        # 5. Generation
         generation_started = time.perf_counter()
         _generation_model.set(None)
         answer = generate_grounded_answer(
             self.settings,
             question=question,
             context=context_str,
-            retrieved_chunks=retrieved.results,
+            retrieved_chunks=reranked_chunks,
+            intent=query_analysis.primary_intent.value,
             generate_fn=_generate,
         )
         generation_latency_ms = _elapsed_ms(generation_started)
         total_latency_ms = _elapsed_ms(started)
-        sources = citations_from(retrieved.results)
+        sources = citations_from(reranked_chunks)
+
+        # 6. Structured Diagnostics Logging
+        log_rag_diagnostics(
+            question=question,
+            pipeline_mode="vector",
+            query_analysis=query_analysis,
+            vector_candidates=retrieved.results,
+            reranked_chunks=reranked_chunks,
+            final_context=context_str,
+            final_answer=answer,
+            debug_enabled=getattr(self.settings, "rag_debug", False),
+        )
 
         logger.info("Query completed paper_ids=%s", paper_ids)
         return VectorQueryResponse(
             question=question,
             answer=answer,
             sources=sources,
-            retrieved_chunks=retrieved.results,
+            retrieved_chunks=reranked_chunks,
             embedding_latency_ms=retrieved.embedding_latency_ms,
             retrieval_latency_ms=retrieved.retrieval_latency_ms,
             generation_latency_ms=generation_latency_ms,
@@ -265,6 +298,7 @@ def generate_grounded_answer(
     question: str,
     context: str,
     retrieved_chunks: list[RetrievedChunk] | None = None,
+    intent: str = "general",
     generate_fn=None,
 ) -> str:
     """Generate a clean, grounded 1-3 sentence answer with strict validation and retry."""
@@ -272,8 +306,8 @@ def generate_grounded_answer(
         return NO_EVIDENCE_ANSWER
 
     gen = generate_fn or _generate
-    clean_context = context.strip()[:1000]
-    prompt = build_grounded_prompt(question, clean_context)
+    clean_context = context.strip()[:1800]
+    prompt = build_grounded_prompt(question, clean_context, intent=intent)
     chunk_count = len(retrieved_chunks) if retrieved_chunks is not None else "N/A"
 
     logger.info(
@@ -419,8 +453,8 @@ def _format_local_prompt(prompt: str) -> str:
 
     if question and context:
         return (
-            "Answer the question based on the evidence below in 1-3 direct sentences.\n\n"
-            f"Evidence:\n{context[:1000]}\n\n"
+            f"Based on the following evidence, answer the question directly in 1-3 sentences.\n\n"
+            f"Evidence:\n{context[:1200]}\n\n"
             f"Question:\n{question}\n\n"
             "Answer:"
         )
@@ -473,10 +507,31 @@ def _generate_local(settings: Settings, prompt: str, max_new_tokens: int = 256) 
         if isinstance(generator, tuple):
             tokenizer, model = generator
             inputs = tokenizer(clean_prompt[:2048], return_tensors="pt", truncation=True)
-            outputs = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                min_new_tokens=6,
+                repetition_penalty=1.3,
+                no_repeat_ngram_size=3,
+                do_sample=False,
+            )
             text = tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
         else:
-            result = generator(clean_prompt[:4000], max_new_tokens=max_new_tokens, do_sample=False)
+            try:
+                result = generator(
+                    clean_prompt[:4000],
+                    max_new_tokens=max_new_tokens,
+                    min_new_tokens=6,
+                    repetition_penalty=1.3,
+                    no_repeat_ngram_size=3,
+                    do_sample=False,
+                )
+            except TypeError:
+                result = generator(
+                    clean_prompt[:4000],
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                )
             if not result:
                 raise RuntimeError("The local language model returned no text.")
             text = str(result[0].get("generated_text", "")).strip()

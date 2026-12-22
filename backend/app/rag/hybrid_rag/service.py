@@ -16,7 +16,11 @@ from app.rag.vector_rag.prompts import (
     NO_EVIDENCE_ANSWER,
     clean_and_validate_answer,
     filter_table_noise,
+    format_evidence_context,
 )
+from app.retrieval.diagnostics import log_rag_diagnostics
+from app.retrieval.query_understanding import analyze_query
+from app.retrieval.reranker import LocalReranker
 from app.rag.vector_rag.service import (
     VectorRAGService,
     _generate,
@@ -207,16 +211,24 @@ class HybridRAGService:
         logger.info("HybridRAG query started paper_ids=%s top_k=%s path_depth=%s", paper_ids, top_k, path_depth)
         resolved_top_k = self.vector_service.resolve_top_k(top_k)
 
-        # 1. Dense Vector Retrieval
-        vector = self.vector_service.retrieve(question, paper_ids, top_k)
+        # 1. Query understanding & rewriting
+        query_analysis = analyze_query(question)
+        candidate_k = max(resolved_top_k * 3, getattr(self.settings, "retrieval_candidate_k", 15))
+
+        # 2. Dense Vector Retrieval (using rewritten query)
+        vector = self.vector_service.retrieve(query_analysis.retrieval_query, paper_ids, candidate_k)
+        if not vector.results and query_analysis.retrieval_query != question:
+            vector = self.vector_service.retrieve(question, paper_ids, candidate_k)
         dense_results = vector.results
 
-        # 2. BM25 Lexical Retrieval
-        bm25_results = self.bm25_retrieve(question, paper_ids, resolved_top_k)
+        # 3. BM25 Lexical Retrieval (using rewritten query)
+        bm25_results = self.bm25_retrieve(query_analysis.retrieval_query, paper_ids, candidate_k)
+        if not bm25_results and query_analysis.retrieval_query != question:
+            bm25_results = self.bm25_retrieve(question, paper_ids, candidate_k)
 
-        # 3. Reciprocal Rank Fusion (RRF)
+        # 4. Reciprocal Rank Fusion (RRF)
         if bm25_results:
-            rrf_results = reciprocal_rank_fusion(dense_results, bm25_results, top_k=resolved_top_k)
+            rrf_results = reciprocal_rank_fusion(dense_results, bm25_results, top_k=candidate_k)
         else:
             rrf_results = dense_results
 
@@ -224,11 +236,13 @@ class HybridRAGService:
         logger.info("HybridRAG dense result count: %d", len(dense_results))
         logger.info("HybridRAG BM25 result count: %d", len(bm25_results))
         logger.info("HybridRAG RRF result count: %d", len(rrf_results))
-        logger.info("HybridRAG final top-K chunk IDs: %s", [c.chunk_id for c in rrf_results])
+        logger.info("HybridRAG top candidate chunk IDs: %s", [c.chunk_id for c in rrf_results])
 
-        # 4. Graph Retrieval
+        # 5. Graph Retrieval
         try:
-            graph = self.graph_service.retrieve(question, paper_ids, top_k, path_depth)
+            graph = self.graph_service.retrieve(query_analysis.retrieval_query, paper_ids, resolved_top_k, path_depth)
+            if not (graph and graph.results) and query_analysis.retrieval_query != question:
+                graph = self.graph_service.retrieve(question, paper_ids, resolved_top_k, path_depth)
         except Exception as exc:
             logger.warning("Graph retrieval unavailable or skipped in HybridRAG: %s", exc)
             graph = None
@@ -260,10 +274,38 @@ class HybridRAGService:
                 llm_model=configured_llm_model_name(self.settings),
             )
 
-        candidate_chunks = combined[:3]
+        # 6. Local Reranking & Section Filtering
+        all_candidate_chunks = [
+            RetrievedChunk(
+                rank=i + 1,
+                score=item.score,
+                chunk_id=item.chunk_id,
+                paper_id=item.paper_id,
+                title=item.title,
+                page=item.page,
+                section=item.section,
+                source_filename=item.source_filename,
+                text=item.text,
+            )
+            for i, item in enumerate(combined)
+        ]
+
+        reranker = LocalReranker(self.settings)
+        reranked_chunks = reranker.rerank(
+            all_candidate_chunks,
+            query_analysis,
+            top_k=resolved_top_k,
+        )
+
+        reranked_ids = {c.chunk_id for c in reranked_chunks}
+        fused_reranked_evidence = [item for item in combined if item.chunk_id in reranked_ids]
+        if not fused_reranked_evidence:
+            fused_reranked_evidence = combined[:resolved_top_k]
+
+        # 7. Context Construction with Section Provenance
         evidence_blocks = [
-            f"Evidence {i}:\n{filter_table_noise(item.text)}"
-            for i, item in enumerate(candidate_chunks, start=1)
+            f"Evidence {i} [Page: {item.page}, Section: {item.section or 'N/A'}]:\n{filter_table_noise(item.text)}"
+            for i, item in enumerate(fused_reranked_evidence, start=1)
             if filter_table_noise(item.text)
         ]
         graph_facts = [
@@ -279,31 +321,36 @@ class HybridRAGService:
             context_parts.append("\n\n".join(evidence_blocks))
         context_str = "\n\n".join(context_parts)
 
+        # 8. Generation
         generation_started = time.perf_counter()
         _generation_model.set(None)
         answer = generate_grounded_answer(
             self.settings,
             question=question,
             context=context_str,
-            retrieved_chunks=[
-                RetrievedChunk(
-                    rank=i + 1,
-                    score=item.score,
-                    chunk_id=item.chunk_id,
-                    paper_id=item.paper_id,
-                    title=item.title,
-                    page=item.page,
-                    section=item.section,
-                    source_filename=item.source_filename,
-                    text=item.text,
-                )
-                for i, item in enumerate(combined)
-            ],
+            retrieved_chunks=reranked_chunks,
+            intent=query_analysis.primary_intent.value,
             generate_fn=_generate,
         )
         generation_latency_ms = _elapsed_ms(generation_started)
         total_latency_ms = _elapsed_ms(started)
-        sources = _citations(combined)
+        sources = _citations(fused_reranked_evidence)
+
+        # 9. Structured Diagnostics Logging
+        log_rag_diagnostics(
+            question=question,
+            pipeline_mode="hybrid",
+            query_analysis=query_analysis,
+            vector_candidates=dense_results,
+            bm25_candidates=bm25_results,
+            graph_entities=graph.entities if graph else [],
+            graph_relationships=graph.relationships if graph else [],
+            rrf_candidates=rrf_results,
+            reranked_chunks=reranked_chunks,
+            final_context=context_str,
+            final_answer=answer,
+            debug_enabled=getattr(self.settings, "rag_debug", False),
+        )
 
         return HybridQueryResponse(
             question=question,
@@ -311,7 +358,7 @@ class HybridRAGService:
             sources=sources,
             vector_evidence=vector_evidence,
             graph_evidence=graph_evidence,
-            combined_evidence=combined,
+            combined_evidence=fused_reranked_evidence,
             entities=graph.entities if graph else [],
             relationships=graph.relationships if graph else [],
             vector_retrieval_latency_ms=vector.latency_ms,

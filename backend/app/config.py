@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     local_vector_node_label: str = "LiteratureChunkDev"
     vector_embedding_dimension: int = 1536
 
+    rag_debug: bool = Field(default=False)
+    retrieval_candidate_k: int = 15
+    rerank_top_k: int = 3
+    min_relevance_score: float = 0.20
+    reranker_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+
     papers_dir: Path = BACKEND_ROOT / "data" / "papers"
     processed_dir: Path = BACKEND_ROOT / "data" / "processed"
     chunks_dir: Path = BACKEND_ROOT / "data" / "chunks"

@@ -45,8 +45,27 @@ METADATA_TAG_PATTERN = re.compile(
 SOURCE_TAG_PATTERN = re.compile(r"\[Source:\s*[^\]]+\]", re.IGNORECASE)
 
 
-def build_grounded_prompt(question: str, context: str | list[RetrievedChunk]) -> str:
-    """Build a concise, direct prompt asking FLAN-T5 for a 1-3 sentence grounded answer."""
+def format_evidence_context(chunks: list[RetrievedChunk]) -> str:
+    """Format structured evidence blocks with clean provenance boundaries."""
+    from app.retrieval.section_utils import clean_evidence_text
+
+    blocks: list[str] = []
+    for i, c in enumerate(chunks, start=1):
+        clean_text = clean_evidence_text(filter_table_noise(c.text))
+        if not clean_text:
+            continue
+        sec_label = f"Section: {c.section}" if c.section else "Section: N/A"
+        page_label = f"Page: {c.page}" if c.page is not None else "Page: N/A"
+        blocks.append(f"Evidence {i} [{page_label}, {sec_label}]:\n{clean_text}")
+    return "\n\n".join(blocks)
+
+
+def build_grounded_prompt(
+    question: str,
+    context: str | list[RetrievedChunk],
+    intent: str = "general",
+) -> str:
+    """Build a concise, direct prompt asking the model for a grounded answer."""
     sources_summary = ""
     if isinstance(context, list):
         evidence_text = "\n\n".join(filter_table_noise(c.text) for c in context)

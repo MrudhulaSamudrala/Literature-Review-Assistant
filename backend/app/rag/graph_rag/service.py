@@ -49,6 +49,9 @@ from app.rag.vector_rag.service import (
     normalize_llm_provider,
     resolve_generation_model_name,
 )
+from app.retrieval.diagnostics import log_rag_diagnostics
+from app.retrieval.query_understanding import analyze_query
+from app.retrieval.reranker import LocalReranker
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +93,16 @@ def chunks_to_graph_nodes(chunks: list[ChunkRecord]) -> list[TextNode]:
 
 
 def question_keywords(question: str) -> list[str]:
-    return _DevelopmentSynonymLLM().predict(None, query_str=question, max_keywords=10).split("^")
+    base_keywords = _DevelopmentSynonymLLM().predict(None, query_str=question, max_keywords=10).split("^")
+    try:
+        qa = analyze_query(question)
+        extra = [canonical_entity(w) for w in (qa.extracted_entities + qa.expanded_terms[:4])]
+        for e in extra:
+            if e and e not in base_keywords:
+                base_keywords.append(e)
+    except Exception:
+        pass
+    return [k for k in base_keywords if k]
 
 
 def filter_graph_rows(
@@ -342,7 +354,17 @@ class GraphRAGService:
         path_depth: int,
     ) -> GraphQueryResponse:
         started = time.perf_counter()
-        retrieved = self.retrieve(question, paper_ids, top_k, path_depth)
+        resolved_top_k = _resolve_top_k(self.settings, top_k)
+
+        # 1. Query understanding & rewriting
+        query_analysis = analyze_query(question)
+        candidate_k = max(resolved_top_k * 3, getattr(self.settings, "retrieval_candidate_k", 15))
+
+        # 2. Graph retrieval
+        retrieved = self.retrieve(query_analysis.retrieval_query, paper_ids, candidate_k, path_depth)
+        if not retrieved.results and query_analysis.retrieval_query != question:
+            retrieved = self.retrieve(question, paper_ids, candidate_k, path_depth)
+
         if not retrieved.results:
             return GraphQueryResponse(
                 question=question,
@@ -356,10 +378,19 @@ class GraphRAGService:
                 total_latency_ms=_elapsed_ms(started),
                 llm_model=configured_llm_model_name(self.settings),
             )
-        candidate_chunks = retrieved.results[:3]
+
+        # 3. Local Reranking & Section Filtering
+        reranker = LocalReranker(self.settings)
+        reranked_chunks = reranker.rerank(
+            retrieved.results,
+            query_analysis,
+            top_k=resolved_top_k,
+        )
+
+        # 4. Context Construction
         evidence_blocks = [
-            f"Evidence {i}:\n{filter_table_noise(chunk.text)}"
-            for i, chunk in enumerate(candidate_chunks, start=1)
+            f"Evidence {i} [Page: {chunk.page}, Section: {chunk.section or 'N/A'}]:\n{filter_table_noise(chunk.text)}"
+            for i, chunk in enumerate(reranked_chunks, start=1)
             if filter_table_noise(chunk.text)
         ]
         graph_facts = [
@@ -375,18 +406,34 @@ class GraphRAGService:
             context_parts.append("\n\n".join(evidence_blocks))
         context_str = "\n\n".join(context_parts)
 
+        # 5. Generation
         generation_started = time.perf_counter()
         _generation_model.set(None)
         answer = generate_grounded_answer(
             self.settings,
             question=question,
             context=context_str,
-            retrieved_chunks=retrieved.results,
+            retrieved_chunks=reranked_chunks,
+            intent=query_analysis.primary_intent.value,
             generate_fn=_generate,
         )
         generation_latency_ms = _elapsed_ms(generation_started)
         total_latency_ms = _elapsed_ms(started)
-        sources = citations_from(retrieved.results)
+        sources = citations_from(reranked_chunks)
+
+        # 6. Structured Diagnostics Logging
+        log_rag_diagnostics(
+            question=question,
+            pipeline_mode="graph",
+            query_analysis=query_analysis,
+            graph_entities=retrieved.entities,
+            graph_relationships=retrieved.relationships,
+            graph_candidates=retrieved.results,
+            reranked_chunks=reranked_chunks,
+            final_context=context_str,
+            final_answer=answer,
+            debug_enabled=getattr(self.settings, "rag_debug", False),
+        )
 
         return GraphQueryResponse(
             question=question,
@@ -394,7 +441,7 @@ class GraphRAGService:
             sources=sources,
             entities=retrieved.entities,
             relationships=retrieved.relationships,
-            retrieved_chunks=retrieved.results,
+            retrieved_chunks=reranked_chunks,
             retrieval_latency_ms=retrieved.latency_ms,
             generation_latency_ms=generation_latency_ms,
             total_latency_ms=total_latency_ms,

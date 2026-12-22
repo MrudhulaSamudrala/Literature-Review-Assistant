@@ -10,12 +10,17 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Configure headless matplotlib cache
+# Configure headless matplotlib cache if available
 os.environ.setdefault("MPLCONFIGDIR", tempfile.gettempdir())
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    HAS_MATPLOTLIB = True
+except ImportError:
+    matplotlib = None  # type: ignore
+    plt = None  # type: ignore
+    HAS_MATPLOTLIB = False
 import numpy as np
 
 from app.evaluation.evaluator import QueryEvaluationResult
@@ -206,6 +211,9 @@ class EvaluationReporter:
         aggregated: dict[str, dict[str, Any]],
     ) -> list[Path]:
         """Generate 5 publication-ready comparison bar charts."""
+        if not HAS_MATPLOTLIB or plt is None:
+            logger.warning("Matplotlib is not installed. Skipping visual charts generation.")
+            return []
         created_paths: list[Path] = []
         methods = ["vector", "graph", "hybrid"]
         method_labels = ["VectorRAG", "GraphRAG", "HybridRAG"]

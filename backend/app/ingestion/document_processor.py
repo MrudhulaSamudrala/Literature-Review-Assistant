@@ -5,6 +5,7 @@ import logging
 from llama_index.core import Document
 
 from app.ingestion.models import PageText, PaperMetadata
+from app.retrieval.section_utils import infer_section_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -76,13 +77,5 @@ def pages_to_documents(paper: PaperMetadata, pages: list[PageText]) -> list[Docu
 
 
 def infer_section(text: str) -> str | None:
-    """Use a heading only when the text starts with a recognizable section label."""
-
-    for line in text.splitlines():
-        candidate = line.strip().strip(":").strip()
-        if not candidate:
-            continue
-        if candidate.lower() in _KNOWN_SECTIONS:
-            return candidate
-        return None
-    return None
+    """Infer section name using section header detection."""
+    return infer_section_from_text(text)

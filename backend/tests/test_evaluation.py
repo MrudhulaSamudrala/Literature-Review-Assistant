@@ -160,10 +160,15 @@ def test_reporter_aggregation_and_exports(tmp_path: Path) -> None:
     csv_path = reporter.export_csv(sample_res)
     assert csv_path.exists()
 
+    from app.evaluation.report import HAS_MATPLOTLIB
+
     charts = reporter.generate_charts(aggregated)
-    assert len(charts) == 5
-    for c in charts:
-        assert c.exists()
+    if HAS_MATPLOTLIB:
+        assert len(charts) == 5
+        for c in charts:
+            assert c.exists()
+    else:
+        assert len(charts) == 0
 
     md_path = reporter.generate_markdown_report(sample_res, aggregated)
     assert md_path.exists()

@@ -124,11 +124,18 @@ class SemanticChunker:
         return chunks
 
 
+_CACHED_BREAKPOINT_EMBEDDINGS: dict[str, BaseEmbedding] = {}
+
+
 def _build_local_embedding(model_name: str) -> BaseEmbedding:
+    if model_name in _CACHED_BREAKPOINT_EMBEDDINGS:
+        return _CACHED_BREAKPOINT_EMBEDDINGS[model_name]
     try:
         from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 
-        return HuggingFaceEmbedding(model_name=model_name)
+        instance = HuggingFaceEmbedding(model_name=model_name)
+        _CACHED_BREAKPOINT_EMBEDDINGS[model_name] = instance
+        return instance
     except Exception as exc:
         logger.exception("Failed to load local embedding model %s", model_name)
         raise IngestionError(

@@ -1,28 +1,29 @@
 import { RAG_MODES } from "../types";
 
-export default function ModeSelector({ value, onChange }) {
+export default function ModeSelector({ value, onChange, className = "" }) {
   return (
-    <fieldset className="panel">
-      <legend>RAG architecture</legend>
-      <div className="mode-grid">
-        {RAG_MODES.map((mode) => (
-          <label
-            key={mode.id}
-            className={`${value === mode.id ? "mode-card active" : "mode-card"}${mode.disabled ? " disabled" : ""}`}
-          >
-            <input
-              type="radio"
-              name="rag-mode"
-              value={mode.id}
-              checked={value === mode.id}
+    <div className={`retrieval-mode-control ${className}`}>
+      <span className="control-label">Retrieval Method:</span>
+      <div className="segmented-control" role="radiogroup" aria-label="Retrieval Method">
+        {RAG_MODES.map((mode) => {
+          const isActive = value === mode.id;
+          return (
+            <button
+              type="button"
+              key={mode.id}
+              role="radio"
+              aria-checked={isActive}
               disabled={mode.disabled}
-              onChange={() => onChange(mode.id)}
-            />
-            <strong>{mode.label}</strong>
-            <p>{mode.description}</p>
-          </label>
-        ))}
+              className={`segmented-item ${isActive ? "active" : ""}`}
+              onClick={() => onChange(mode.id)}
+              title={mode.description}
+            >
+              <span className="mode-indicator" />
+              <span className="mode-title">{mode.label}</span>
+            </button>
+          );
+        })}
       </div>
-    </fieldset>
+    </div>
   );
 }
